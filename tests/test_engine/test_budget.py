@@ -10,8 +10,12 @@ Tests cover the graduation path:
 
 from __future__ import annotations
 
+import asyncio
+import json
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from pydantic import ValidationError as PydanticValidationError
@@ -690,9 +694,7 @@ def _write_child_workflow(dir_path: Path) -> None:
 class TestBudgetSubworkflowRollup:
     """C1: sub-workflow (type: workflow) spend rolls into the parent budget.
 
-    Guards the parent-level merge call site
-    (``self.usage_tracker.merge(child_engine.usage_tracker.get_summary())``)
-    that had to be re-applied on top of main's ``_run_child_engine`` refactor.
+    Guards the merge of the child's usage in ``_run_child_engine``.
     The ``merge()`` unit test proves the primitive; these prove the engine
     actually wires it end-to-end so a parent budget accounts for delegated cost.
     """
@@ -749,6 +751,185 @@ class TestBudgetSubworkflowRollup:
 
         # The overshoot is entirely attributable to delegated child spend.
         assert exc_info.value.spent_usd > 0.001
+
+    @staticmethod
+    def _write(path: Path, steps: dict[str, Any], budget: float | None = 0.50) -> None:
+        """Write a workflow that starts at its first step and prices input at $400 per Mtok."""
+        first = [*steps.get("for_each", []), *steps["agents"]][0]
+        workflow = {
+            "name": path.stem,
+            "entry_point": first["name"],
+            "runtime": {"provider": "copilot"},
+            "limits": {"budget_usd": budget, "budget_mode": "enforce"},
+            "cost": {"pricing": {"gpt-4": {"input_per_mtok": 400, "output_per_mtok": 0}}},
+        }
+        path.write_text(json.dumps({"workflow": workflow, **steps}), encoding="utf-8")
+
+    @staticmethod
+    def _answer(cents: int, content: dict[str, Any], *, partial: bool = False) -> AgentOutput:
+        return AgentOutput(
+            content=content,
+            raw_response="",
+            model="gpt-4",
+            input_tokens=cents * 25,
+            output_tokens=0,
+            partial=partial,
+        )
+
+    def _group_engine(
+        self,
+        tmp_path: Path,
+        execute: Any,
+        *,
+        budget: float | None,
+        validator: bool = False,
+        interrupt: asyncio.Event | None = None,
+    ) -> WorkflowEngine:
+        """Build a parent that runs ``child.yaml`` for a and b, then the agent ``after``."""
+        from conductor.config.loader import load_config
+
+        inner = {
+            "name": "inner",
+            "model": "gpt-4",
+            "prompt": "{{ workflow.input.item }}",
+            "output": {"result": {"type": "string"}},
+            "routes": [{"to": "$end"}],
+            **({"validator": {"criteria": "check"}} if validator else {}),
+        }
+        output = {"result": "{{ inner.output.result }}"}
+        self._write(tmp_path / "child.yaml", {"agents": [inner], "output": output})
+        group = {
+            "name": "each",
+            "type": "for_each",
+            "source": "workflow.input.items",
+            "as": "item",
+            "max_concurrent": 1,
+            "failure_mode": "continue_on_error",
+            "agent": {
+                "name": "delegate",
+                "type": "workflow",
+                "workflow": "child.yaml",
+                "input_mapping": {"item": "{{ item }}"},
+            },
+            "routes": [{"to": "after"}],
+        }
+        after = {
+            "name": "after",
+            "model": "gpt-4",
+            "prompt": "after",
+            "output": {"result": {"type": "string"}},
+            "routes": [{"to": "$end"}],
+        }
+        parent = tmp_path / "parent.yaml"
+        self._write(parent, {"for_each": [group], "agents": [after]}, budget)
+        provider = CopilotProvider(mock_handler=lambda *_a, **_kw: {})
+        provider.execute = execute  # type: ignore[method-assign]
+        return WorkflowEngine(
+            load_config(parent),
+            provider,
+            workflow_path=parent,
+            interrupt_event=interrupt,
+            # No client is connected, so an interrupted agent would run again at once.
+            web_dashboard=SimpleNamespace(has_connections=lambda: False),  # type: ignore[arg-type]
+        )
+
+    async def test_stopped_child_counts_toward_the_parent_budget(self, tmp_path: Path) -> None:
+        """$0.70 of the stopped child and $0.20 of its sibling exceed the parent's $0.50."""
+        prompts: list[str] = []
+
+        async def execute(*, rendered_prompt: str, **kwargs: Any) -> AgentOutput:
+            prompts.append(rendered_prompt)
+            if prompts == ["a"]:
+                return self._answer(70, {"result": "partial"}, partial=True)
+            return self._answer(20 if rendered_prompt == "b" else 40, {"result": "ok"})
+
+        engine = self._group_engine(tmp_path, execute, budget=0.50)
+        with pytest.raises(BudgetExceededError) as stop:
+            await engine.run({"items": ["a", "b"]})
+
+        assert prompts == ["a", "b"]
+        assert stop.value.spent_usd == pytest.approx(0.90)
+        assert list(engine.context.agent_outputs["each"]["errors"]) == ["0"]
+
+    @pytest.mark.parametrize("how", ["budget", "cancelled"])
+    async def test_nested_child_is_merged_once_when_it_does_not_finish(
+        self, tmp_path: Path, how: str
+    ) -> None:
+        """The $0.70 of a child of a child reaches the root once, and its exception too."""
+        from conductor.config.loader import load_config
+
+        last = [{"name": "slow", "model": "gpt-4", "prompt": "slow", "routes": [{"to": "$end"}]}]
+        inner = {"name": "inner", "model": "gpt-4", "prompt": "inner", "routes": [{"to": "slow"}]}
+        self._write(
+            tmp_path / "leaf.yaml",
+            {"agents": [inner, *last]},
+            budget=0.50 if how == "budget" else None,
+        )
+        for name, child in (("middle", "leaf"), ("root", "middle")):
+            step = {"name": "delegate", "type": "workflow", "workflow": f"{child}.yaml"}
+            self._write(
+                tmp_path / f"{name}.yaml",
+                {"agents": [{**step, "routes": [{"to": "$end"}]}]},
+                budget=None,
+            )
+        slow = asyncio.Event()
+
+        async def execute(*, agent: AgentDef, **kwargs: Any) -> AgentOutput:
+            if agent.name == "slow":
+                slow.set()
+                await asyncio.Event().wait()
+            return self._answer(70, {"result": "ok"})
+
+        provider = CopilotProvider(mock_handler=lambda *_a, **_kw: {})
+        provider.execute = execute  # type: ignore[method-assign]
+        root = tmp_path / "root.yaml"
+        engine = WorkflowEngine(load_config(root), provider, workflow_path=root)
+        run = asyncio.create_task(engine.run({}))
+        if how == "cancelled":
+            await asyncio.wait_for(slow.wait(), 10)
+            run.cancel()
+        with pytest.raises(BudgetExceededError if how == "budget" else asyncio.CancelledError):
+            await asyncio.wait_for(run, 10)
+
+        usage = engine.usage_tracker.get_summary()
+        assert [r.agent_name for r in usage.agents] == ["inner"]
+        assert usage.total_cost_usd == pytest.approx(0.70)
+
+    @pytest.mark.parametrize("interrupted", ["partial", "empty", "validator"])
+    async def test_budget_stop_does_not_interrupt_the_next_child(
+        self, tmp_path: Path, interrupted: str
+    ) -> None:
+        """Like ``claude-agent-sdk``, the provider returns at once while the event is set."""
+        interrupt = asyncio.Event()
+        prompts: list[str] = []
+
+        async def execute(*, agent: AgentDef, rendered_prompt: str, **kwargs: Any) -> AgentOutput:
+            if interrupt.is_set():
+                return self._answer(0, {}, partial=True)
+            grading = "passed" in (agent.output or {})
+            if not grading:
+                prompts.append(rendered_prompt)
+            if prompts == ["a"] and grading == (interrupted == "validator"):
+                interrupt.set()
+                content = {"result": "partial"} if interrupted == "partial" else {}
+                return self._answer(0 if grading else 70, content, partial=True)
+            if grading:
+                return self._answer(0, {"passed": True, "issues": []})
+            return self._answer(70 if prompts == ["a"] else 10, {"result": "ok"})
+
+        engine = self._group_engine(
+            tmp_path,
+            execute,
+            budget=None,
+            validator=interrupted == "validator",
+            interrupt=interrupt,
+        )
+        await asyncio.wait_for(engine.run({"items": ["a", "b"]}), 10)
+
+        assert prompts == ["a", "b", "after"]
+        group = engine.context.agent_outputs["each"]
+        assert group["errors"]["0"]["exception_type"] == "BudgetExceededError"
+        assert group["outputs"] == [{"result": "ok"}]
 
 
 class TestContinuationBudget:

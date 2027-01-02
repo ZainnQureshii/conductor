@@ -468,7 +468,9 @@ A root route to `$continue` starts a new generation of the same run
 - Usage: an interrupted attempt whose output is not kept, and the answer a dialog replaces, are
   recorded under the agent's own name through `_record_dropped_attempt`, so their cost counts
   toward the budget. An attempt whose validation is interrupted or cancelled goes to its
-  `(validator)` row, and that includes the siblings a fail-fast group cancels.
+  `(validator)` row, and that includes the siblings a fail-fast group cancels. `_run_child_engine`
+  merges the usage of a sub-workflow into its parent once, whether the child finishes, raises or
+  is cancelled.
 - Parallel and for-each members render with the current `guidance_section`.
 - Applied guidance lives in `WorkflowContext.user_guidance` and is dropped at a continue-as-new
   boundary; text still queued in the channel is not drained there and is applied at the new

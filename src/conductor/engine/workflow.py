@@ -4455,13 +4455,7 @@ class WorkflowEngine:
         self._inherit_gate_timing(child_engine)
 
         output = await self._run_child_engine(child_engine, sub_inputs, agent)
-        # Roll the child's spend up into the parent tracker so a parent-level
-        # cost budget accounts for sub-workflow delegation. Without this,
-        # type:workflow spend lives only in the child's tracker and bypasses
-        # the parent's enforce-mode budget entirely.
-        usage = child_engine.usage_tracker.get_summary()
-        self.usage_tracker.merge(usage)
-        return output, usage
+        return output, child_engine.usage_tracker.get_summary()
 
     @staticmethod
     def _subworkflow_completion_data(
@@ -4611,11 +4605,7 @@ class WorkflowEngine:
         self._inherit_gate_timing(child_engine)
 
         output = await self._run_child_engine(child_engine, sub_inputs, agent)
-        usage = child_engine.usage_tracker.get_summary()
-        # Roll child spend up into the parent tracker (see _execute_subworkflow)
-        # so a parent-level cost budget accounts for delegated sub-workflow cost.
-        self.usage_tracker.merge(usage)
-        return output, usage
+        return output, child_engine.usage_tracker.get_summary()
 
     async def _ensure_plugin_marketplaces(self) -> None:
         """Resolve declared plugin sources if nobody else already did.
@@ -4733,7 +4723,7 @@ class WorkflowEngine:
         sub_inputs: dict[str, Any],
         agent: WorkflowStepDef,
     ) -> dict[str, Any]:
-        """Run a child sub-workflow engine and convert child-level termination.
+        """Run a child engine, merge its usage and convert child-level termination.
 
         A ``WorkflowTerminated`` raised by a child sub-workflow (i.e. a
         ``type: terminate`` step with ``status: failed`` inside the child)
@@ -4792,6 +4782,11 @@ class WorkflowEngine:
                 terminated_reason=exc.reason,
                 terminated_by=exc.terminated_by,
             ) from exc
+        finally:
+            # Roll the child's spend up into the parent tracker so a parent-level
+            # cost budget accounts for sub-workflow delegation. A child that
+            # fails, stops on its own budget or is cancelled was billed as well.
+            self.usage_tracker.merge(child_engine.usage_tracker.get_summary())
 
     async def _get_provider_for_agent(self, agent: AgentDef) -> AgentProvider | None:
         """Resolve the provider that will (or did) execute ``agent``.
@@ -8358,10 +8353,10 @@ class WorkflowEngine:
 
     async def _resume_interrupted_step(self, step_name: str, *, retrying: bool = True) -> str:
         """Pause an interrupted step that has no result to accept."""
-        # The step runs again from here, so its dropped spend must still fit.
-        self._check_budget()
         if self._interrupt_event is not None:
             self._interrupt_event.clear()
+        # The step runs again from here, so its dropped spend must still fit.
+        self._check_budget()
         pause = await self._handle_web_pause(
             step_name,
             None,
@@ -10804,6 +10799,11 @@ class WorkflowEngine:
                         _agent_elapsed = _time.time() - _agent_start
                         # Part of _agent_elapsed that dropped attempts already recorded
                         _dropped_elapsed = 0.0
+
+                        # This interrupt is handled below. A stop there must not
+                        # leave the shared event set for the next sub-workflow.
+                        if output.partial and self._interrupt_event is not None:
+                            self._interrupt_event.clear()
 
                         # Without content to keep, or with a dashboard, no decision
                         # below accepts this output. The CLI menu can, so
