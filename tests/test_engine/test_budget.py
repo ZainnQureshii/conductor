@@ -16,6 +16,7 @@ import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError as PydanticValidationError
@@ -36,6 +37,7 @@ from conductor.engine.limits import LimitEnforcer
 from conductor.engine.workflow import WorkflowEngine
 from conductor.events import WorkflowEventEmitter
 from conductor.exceptions import BudgetExceededError, ExecutionError
+from conductor.gates.interrupt import InterruptAction, InterruptResult
 from conductor.providers.base import AgentOutput
 from conductor.providers.copilot import CopilotProvider
 from conductor.redaction import REDACTED_MARKER, RunRedactor
@@ -945,41 +947,139 @@ class TestBudgetSubworkflowRollup:
         assert [r.agent_name for r in usage.agents] == ["inner"]
         assert usage.total_cost_usd == pytest.approx(0.40)
 
-    @pytest.mark.parametrize("interrupted", ["partial", "empty", "validator"])
+    @pytest.mark.parametrize(
+        "interrupted", ["partial", "empty", "validator", "grader", "correction"]
+    )
     async def test_budget_stop_does_not_interrupt_the_next_child(
         self, tmp_path: Path, interrupted: str
     ) -> None:
         """Like ``claude-agent-sdk``, the provider returns at once while the event is set."""
         interrupt = asyncio.Event()
         prompts: list[str] = []
+        in_grader = interrupted in ("validator", "grader")
 
         async def execute(*, agent: AgentDef, rendered_prompt: str, **kwargs: Any) -> AgentOutput:
             if interrupt.is_set():
                 return self._answer(0, {}, partial=True)
             grading = "passed" in (agent.output or {})
             if not grading:
-                prompts.append(rendered_prompt)
-            if prompts == ["a"] and grading == (interrupted == "validator"):
+                prompts.append(rendered_prompt.splitlines()[0])
+            if interrupted == "correction":
+                cut = prompts == ["a", "a"]
+            else:
+                cut = prompts == ["a"] and grading == in_grader
+            if cut:
                 interrupt.set()
-                content = {"result": "partial"} if interrupted == "partial" else {}
+                content = {} if interrupted in ("empty", "validator") else {"result": "cut"}
                 return self._answer(0 if grading else 70, content, partial=True)
             if grading:
-                return self._answer(0, {"passed": True, "issues": []})
-            return self._answer(70 if prompts == ["a"] else 10, {"result": "ok"})
+                return self._answer(0, {"passed": prompts != ["a"], "issues": ["fix"]})
+            over = prompts == ["a"] and in_grader
+            return self._answer(70 if over else 10, {"result": "ok"})
 
         engine = self._group_engine(
             tmp_path,
             execute,
             budget=None,
-            validator=interrupted == "validator",
+            validator=in_grader or interrupted == "correction",
             interrupt=interrupt,
         )
         await asyncio.wait_for(engine.run({"items": ["a", "b"]}), 10)
 
-        assert prompts == ["a", "b", "after"]
+        assert prompts == ["a", *(["a"] if interrupted == "correction" else []), "b", "after"]
         group = engine.context.agent_outputs["each"]
         assert group["errors"]["0"]["exception_type"] == "BudgetExceededError"
         assert group["outputs"] == [{"result": "ok"}]
+
+    @pytest.mark.parametrize("handled", ["by the provider", "between steps", "by a second run"])
+    async def test_budget_stop_keeps_an_interrupt_that_no_call_has_seen(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handled: str
+    ) -> None:
+        """An interrupt that cut a validation is over, and a new one comes with the last answer."""
+        from conductor.config.loader import load_config
+
+        interrupt = asyncio.Event()
+        passed = (0, {"passed": True, "issues": []}, False)
+        # The correction of a is cut, so its first answer is kept.
+        cut = [(0, {"passed": False, "issues": ["fix"]}, False), (0, {"result": "cut"}, True)]
+        items, answers = {
+            "by the provider": (["a"], [(70, {"result": "a"}, False), *cut]),
+            "between steps": (
+                ["a", "b"],
+                [(10, {"result": "a"}, False), *cut, (70, {"result": "b"}, False), passed],
+            ),
+            # The grader of b is cut without an answer, so the group runs again.
+            "by a second run": (
+                ["a", "b"],
+                [
+                    (10, {"result": "a"}, False),
+                    *cut,
+                    (10, {"result": "b"}, False),
+                    (0, {}, True),
+                    (10, {"result": "a"}, False),
+                    passed,
+                    (70, {"result": "b"}, False),
+                    passed,
+                ],
+            ),
+        }[handled]
+        calls: list[str] = []
+
+        async def execute(*, agent: AgentDef, **kwargs: Any) -> AgentOutput:
+            cents, content, partial = answers[len(calls)]
+            calls.append(agent.name)
+            if partial and handled != "by the provider":
+                interrupt.set()
+            return self._answer(cents, content, partial=partial)
+
+        def press_again(event: Any) -> None:
+            done = event.type in ("agent_completed", "for_each_item_completed")
+            if done and len(calls) == len(answers):
+                interrupt.set()
+
+        def step(name: str, prompt: str, target: str) -> dict[str, Any]:
+            return {
+                "name": name,
+                "model": "gpt-4",
+                "prompt": prompt,
+                "output": {"result": {"type": "string"}},
+                "validator": {"criteria": "check"},
+                "routes": [{"to": target}],
+            }
+
+        steps: dict[str, Any] = {"agents": [step("a", "a", "b"), step("b", "b", "$end")]}
+        if handled == "by a second run":
+            inner = step("inner", "{{ item }}", "$end")
+            del inner["routes"]
+            group = {
+                "name": "each",
+                "type": "for_each",
+                "source": "workflow.input.items",
+                "as": "item",
+                "max_concurrent": 1,
+                "agent": inner,
+                "routes": [{"to": "$end"}],
+            }
+            steps = {"for_each": [group], "agents": []}
+        path = tmp_path / "steps.yaml"
+        self._write(path, steps, 0.50)
+        provider = CopilotProvider(mock_handler=lambda *_a, **_kw: {})
+        provider.execute = execute  # type: ignore[method-assign]
+        emitter = WorkflowEventEmitter()
+        emitter.subscribe(press_again)
+        engine = WorkflowEngine(
+            load_config(path), provider, interrupt_event=interrupt, event_emitter=emitter
+        )
+        monkeypatch.setattr(
+            engine,
+            "_prompt_for_interrupt",
+            AsyncMock(return_value=InterruptResult(action=InterruptAction.CONTINUE)),
+        )
+        with pytest.raises(BudgetExceededError):
+            await asyncio.wait_for(engine.run({"items": items}), 10)
+
+        assert len(calls) == len(answers)
+        assert interrupt.is_set()
 
 
 class TestContinuationBudget:

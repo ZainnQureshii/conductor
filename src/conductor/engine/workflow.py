@@ -1188,6 +1188,8 @@ class WorkflowEngine:
 
         # Interrupt support
         self._interrupt_event = interrupt_event
+        # An interrupt cut a validation short, and the answer of the step was kept
+        self._validation_interrupted = False
         self._interrupt_handler = InterruptHandler(skip_gates=skip_gates)
         self._keyboard_listener = keyboard_listener
 
@@ -2308,6 +2310,9 @@ class WorkflowEngine:
         billing_suffix = f" ({billing_label})" if billing_label else ""
 
         if self.limits.budget_mode == "enforce":
+            # That interrupt ends with this run. It must not reach the next sub-workflow.
+            if self._validation_interrupted and self._interrupt_event is not None:
+                self._interrupt_event.clear()
             raise BudgetExceededError(
                 f"Workflow exceeded cost budget (${budget:.2f}): spent ${spent:.2f}"
                 f"{billing_suffix}",
@@ -8259,6 +8264,7 @@ class WorkflowEngine:
         Returns:
             InterruptResult if an interrupt was handled, None otherwise.
         """
+        self._validation_interrupted = False
         if self._interrupt_event is None or not self._interrupt_event.is_set():
             return None
 
@@ -8359,6 +8365,7 @@ class WorkflowEngine:
         """Pause an interrupted step that has no result to accept."""
         if self._interrupt_event is not None:
             self._interrupt_event.clear()
+        self._validation_interrupted = False
         # The step runs again from here, so its dropped spend must still fit.
         self._check_budget()
         pause = await self._handle_web_pause(
@@ -8669,10 +8676,13 @@ class WorkflowEngine:
         try:
             source = await asyncio.shield(lookup)
         except asyncio.CancelledError:
+            # Without an answer, a local call must not borrow another provider's rate.
+            source = PricingSource() if realm is None else None
             try:
                 await asyncio.wait({lookup}, timeout=_CANCELLED_PRICE_LOOKUP_SECONDS)
             finally:
-                source = lookup.result() if lookup.done() else None
+                if lookup.done() and not lookup.cancelled():
+                    source = lookup.result()
                 lookup.cancel()
                 self.usage_tracker.record(usage_label, output, elapsed, source)
             raise
@@ -9143,7 +9153,10 @@ class WorkflowEngine:
             validator_row, agent, output, primary_elapsed, realm
         )
 
-        def keep() -> AgentOutput:
+        def keep(*, interrupted: bool = False) -> AgentOutput:
+            # Some providers clear the event themselves, so a later one is new.
+            if interrupted and self._interrupt_event is not None:
+                self._validation_interrupted |= self._interrupt_event.is_set()
             if held is not None:
                 self.usage_tracker.discard(held)
             return output
@@ -9273,8 +9286,9 @@ class WorkflowEngine:
             },
         )
 
-        if outcome.passed or (validation_cycle is not None and out is not None and out.partial):
-            return keep()
+        grader_cut = out is not None and out.partial
+        if outcome.passed or (validation_cycle is not None and grader_cut):
+            return keep(interrupted=grader_cut)
 
         will_retry = cfg.max_retries > 0
         _emit_v(
@@ -9283,7 +9297,7 @@ class WorkflowEngine:
         )
 
         if not will_retry:
-            return keep()
+            return keep(interrupted=grader_cut)
 
         feedback = self._build_validation_feedback(outcome.issues)
         continuation_state = output.continuation_state
@@ -9373,14 +9387,14 @@ class WorkflowEngine:
         # original so the caller's partial / pause-resume handling (which ran
         # against the non-partial original) isn't bypassed.
         if new_output is None:
-            return keep()
+            return keep(interrupted=True)
         if new_output.partial:
             await self._record_dropped_attempt(
                 validator_row, agent, new_output, _time.time() - _rerun_start, realm
             )
             if not new_output.content:
                 raise ValidatorInterrupted
-            return keep()
+            return keep(interrupted=True)
 
         # The re-run succeeded and is now the effective output (recorded under
         # the primary name by the caller). The now-discarded first attempt keeps

@@ -1227,13 +1227,15 @@ class TestValidatorCostAndFailurePaths:
         assert [r.agent_name for r in usage.agents] == ["y" if step == "parallel" else "team[1]"]
         assert usage.total_cost_usd == pytest.approx(0.40)
 
-    @pytest.mark.parametrize("cancels", [1, 2])
+    @pytest.mark.parametrize("cancels", [1, 2, "every task"])
     async def test_cancelled_price_lookup_does_not_hold_up_the_stop(
-        self, monkeypatch: pytest.MonkeyPatch, cancels: int
+        self, monkeypatch: pytest.MonkeyPatch, cancels: int | str
     ) -> None:
         """The call is counted at the static price when its lookup does not answer.
 
-        A second cancel ends the wait at once and keeps the row too.
+        It never takes the rate that another provider reported for the model. A
+        second cancel ends the wait at once and keeps the row too, also when the
+        lookup itself is cancelled, as ``asyncio.run`` does on a second Ctrl+C.
         """
         monkeypatch.setattr(
             "conductor.engine.workflow._CANCELLED_PRICE_LOOKUP_SECONDS",
@@ -1257,13 +1259,22 @@ class TestValidatorCostAndFailurePaths:
             input_tokens=900,
             output_tokens=400,
         )
+        static_row = engine.usage_tracker.record("static", original, 0.0)
+        engine.usage_tracker.discard(static_row)
+        engine.usage_tracker.set_provider_pricing(
+            "gpt-4", ModelPricing(input_per_mtok=4000, output_per_mtok=0)
+        )
         step = asyncio.create_task(
             engine._apply_validator(agent, original, 0.5, {}, executor, None, None)
         )
         await asyncio.wait_for(looking_up.wait(), 5)
-        for _ in range(cancels):
-            step.cancel()
-            await asyncio.sleep(0)
+        if isinstance(cancels, int):
+            for _ in range(cancels):
+                step.cancel()
+                await asyncio.sleep(0)
+        else:
+            for task in asyncio.all_tasks() - {asyncio.current_task()}:
+                task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(asyncio.shield(step), 5)
 
@@ -1273,7 +1284,8 @@ class TestValidatorCostAndFailurePaths:
             900,
             0.5,
         )
-        assert row.cost_usd is not None
+        assert static_row.cost_usd is not None
+        assert row.cost_usd == pytest.approx(static_row.cost_usd)
 
     @pytest.mark.asyncio
     async def test_validator_timeout_fails_open(self) -> None:
