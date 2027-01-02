@@ -144,7 +144,15 @@ class ValidationOutcome:
 
 
 class ValidatorInterrupted(Exception):
-    """A soft interrupt stopped grading or correction before it returned output."""
+    """A soft interrupt stopped grading or correction before it returned output.
+
+    ``output`` is the empty answer of an interrupted grader, which can still
+    report the tokens it used.
+    """
+
+    def __init__(self, output: AgentOutput | None = None) -> None:
+        super().__init__()
+        self.output = output
 
 
 class OutputValidator:
@@ -282,7 +290,7 @@ class OutputValidator:
             return ValidationOutcome(passed=True, errored=True)
 
         if output.partial and not output.content:
-            raise ValidatorInterrupted
+            raise ValidatorInterrupted(output)
 
         passed, issues, parse_ok = self._parse(output.content)
         return ValidationOutcome(

@@ -6208,6 +6208,8 @@ class WorkflowEngine:
         Args:
             error: The exception that triggered the checkpoint save.
         """
+        # Queued guidance is not in the context yet, so a resume would lose it.
+        self._drain_pending_guidance()
         checkpoint_path = self._write_checkpoint(error, trigger="failure")
         # Only overwrite _last_checkpoint_path on a successful save, so a
         # failed failure-save doesn't discard a still-valid periodic checkpoint
@@ -8665,10 +8667,12 @@ class WorkflowEngine:
         try:
             source = await asyncio.shield(lookup)
         except asyncio.CancelledError:
-            await asyncio.wait({lookup}, timeout=_CANCELLED_PRICE_LOOKUP_SECONDS)
-            source = lookup.result() if lookup.done() else None
-            lookup.cancel()
-            self.usage_tracker.record(usage_label, output, elapsed, source)
+            try:
+                await asyncio.wait({lookup}, timeout=_CANCELLED_PRICE_LOOKUP_SECONDS)
+            finally:
+                source = lookup.result() if lookup.done() else None
+                lookup.cancel()
+                self.usage_tracker.record(usage_label, output, elapsed, source)
             raise
         return self.usage_tracker.record(usage_label, output, elapsed, source)
 
@@ -8805,7 +8809,6 @@ class WorkflowEngine:
         executor: AgentExecutor,
         realm: AgentRealm | None = None,
         *,
-        elapsed: float = 0.0,
         primary_prompts: list[str] | None = None,
     ) -> AgentOutput:
         """Handle dialog mode evaluation and conversation for an agent.
@@ -8821,7 +8824,6 @@ class WorkflowEngine:
             output: The agent's current output.
             agent_context: The context used for agent execution.
             executor: The executor for the agent.
-            elapsed: Seconds the attempt behind ``output`` took.
 
         Returns:
             The original output if dialog was not triggered or declined,
@@ -8843,7 +8845,6 @@ class WorkflowEngine:
         if self._keyboard_listener is not None:
             await self._keyboard_listener.suspend()
 
-        dropped: AgentUsage | None = None
         try:
             dialog_kwargs: _ManagedDialogKwargs = {}
             if realm is not None and realm.binding is not None:
@@ -8867,6 +8868,10 @@ class WorkflowEngine:
                     gate_name=agent.name,
                     prompt=evaluation.question,
                 )
+
+            # The caller has recorded the answer. If it used up the budget, stop
+            # before the user types something that no further call can use.
+            self._check_budget()
 
             dialog_result = await self._execution_session.invoke(
                 self._dialog_handler.handle_dialog(
@@ -8903,9 +8908,6 @@ class WorkflowEngine:
             guidance_section = self.context.get_guidance_prompt_section() or ""
             guidance_section += dialog_guidance
 
-            dropped = await self._record_dropped_attempt(agent.name, agent, output, elapsed, realm)
-            self._check_budget()
-
             new_output = await self._execution_session.invoke(
                 executor.execute(
                     agent,
@@ -8923,9 +8925,6 @@ class WorkflowEngine:
             # recoverable dialog failures.
             raise
         except Exception:
-            if dropped is not None:
-                # The original output is kept after all, so the caller records it.
-                self.usage_tracker.discard(dropped)
             logger.warning(
                 "Dialog handling failed for '%s', using original output",
                 agent.name,
@@ -9081,6 +9080,8 @@ class WorkflowEngine:
         itself fails (or is interrupted), the original output is returned and
         recorded once by the caller under the primary name — it is *not* also
         attributed to the validator row.
+        An interrupted grading call or re-run that
+        reported tokens adds its own validator row.
 
         Args:
             agent: The primary agent (must have ``validator`` set).
@@ -9223,7 +9224,13 @@ class WorkflowEngine:
                     )
             else:
                 outcome = await self._execution_session.invoke(validate_coro)
-        except (asyncio.CancelledError, ValidatorInterrupted):
+        except ValidatorInterrupted as exc:
+            if exc.output is not None:
+                await self._record_dropped_attempt(
+                    validator_row, agent, exc.output, _time.time() - _v_start, realm
+                )
+            raise
+        except asyncio.CancelledError:
             raise
         except Exception as exc:
             if self._execution_session.sealed:
@@ -9241,8 +9248,9 @@ class WorkflowEngine:
         v_cost: float | None = None
         v_billing_mode: BillingMode | None = None
         if outcome.output is not None:
-            v_source = await self._ensure_pricing_resolved(agent, outcome.output.model, realm)
-            v_usage = self.usage_tracker.record(validator_row, outcome.output, _v_elapsed, v_source)
+            v_usage = await self._record_billed_call(
+                validator_row, agent, outcome.output, _v_elapsed, realm
+            )
             v_cost = v_usage.cost_usd
             v_billing_mode = v_usage.billing_mode
 
@@ -9319,6 +9327,7 @@ class WorkflowEngine:
                     return None
                 return await rerun(False)
 
+        _rerun_start = _time.time()
         try:
             new_output = await self._execute_with_agent_timeout(agent, correct())
         except (asyncio.CancelledError, _AmbientCwdMismatch):
@@ -9361,9 +9370,14 @@ class WorkflowEngine:
         # A re-run interrupted mid-flight returns partial output; keep the
         # original so the caller's partial / pause-resume handling (which ran
         # against the non-partial original) isn't bypassed.
-        if new_output is not None and new_output.partial and not new_output.content:
-            raise ValidatorInterrupted
-        if new_output is None or new_output.partial:
+        if new_output is None:
+            return keep()
+        if new_output.partial:
+            await self._record_dropped_attempt(
+                validator_row, agent, new_output, _time.time() - _rerun_start, realm
+            )
+            if not new_output.content:
+                raise ValidatorInterrupted
             return keep()
 
         # The re-run succeeded and is now the effective output (recorded under
@@ -10926,17 +10940,27 @@ class WorkflowEngine:
 
                         # Dialog mode: evaluate whether agent should enter dialog
                         if agent.dialog and not output.partial:
+                            # Count the answer first and take the row back if it is kept.
+                            held = await self._record_dropped_attempt(
+                                agent.name,
+                                resolved_agent,
+                                output,
+                                _agent_elapsed - _dropped_elapsed,
+                                agent_realm,
+                            )
                             dialog_output = await self._handle_dialog(
                                 resolved_agent,
                                 output,
                                 agent_context,
                                 executor,
                                 agent_realm,
-                                elapsed=_agent_elapsed - _dropped_elapsed,
                                 primary_prompts=primary_prompts,
                             )
-                            if dialog_output is not output and self._has_usage(output):
-                                _dropped_elapsed = _agent_elapsed
+                            if held is not None:
+                                if dialog_output is output:
+                                    self.usage_tracker.discard(held)
+                                else:
+                                    _dropped_elapsed = _agent_elapsed
                             output = dialog_output
                             _agent_elapsed = _time.time() - _agent_start
 

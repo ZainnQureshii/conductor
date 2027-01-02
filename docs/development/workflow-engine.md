@@ -453,7 +453,7 @@ A root route to `$continue` starts a new generation of the same run
   `resume --guidance` all go through it.
 - `submit_guidance` only queues (it is the dashboard sink). Sub-workflow engines share the
   parent's channel (`_guidance_channel=`).
-- Two drain points:
+- Three drain points:
   1. `_drain_pending_guidance()` at the top of `_execute_loop`, right after the periodic
      checkpoint call, so every step type sees it. Root-only (`_subworkflow_depth == 0`):
      draining at every depth would let concurrent for-each sub-workflows race for one queued
@@ -463,14 +463,16 @@ A root route to `$continue` starts a new generation of the same run
      text but require a fresh Resume or post-pause submission. Arm that wait before
      emitting `agent_paused`. `drain()` is destructive: a sibling that received no text
      must not treat the broadcast as permission to repeat a tool.
+  3. `_save_checkpoint_on_failure`, root-only like the first, so text still queued when a run
+     stops is in the checkpoint and a resume applies it.
 - `_handle_web_pause` returns `WebPauseOutcome(handled, guidance)` so the caller can try
   `_send_guidance_followup` before re-executing.
 - Usage: an interrupted attempt whose output is not kept, and the answer a dialog replaces, are
   recorded under the agent's own name through `_record_dropped_attempt`, so their cost counts
   toward the budget. An attempt whose validation is interrupted or cancelled goes to its
-  `(validator)` row, and that includes the siblings a fail-fast group cancels. `_run_child_engine`
-  merges the usage of a sub-workflow into its parent once, whether the child finishes, raises or
-  is cancelled.
+  `(validator)` row, and that includes the siblings a fail-fast group cancels. So does an
+  interrupted grader or re-run that reported tokens. `_run_child_engine` merges the usage of a
+  sub-workflow into its parent once, whether the child finishes, raises or is cancelled.
 - Parallel and for-each members render with the current `guidance_section`.
 - Applied guidance lives in `WorkflowContext.user_guidance` and is dropped at a continue-as-new
   boundary; text still queued in the channel is not drained there and is applied at the new

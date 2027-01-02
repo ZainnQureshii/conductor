@@ -13,7 +13,7 @@ import asyncio
 import logging
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -35,7 +35,7 @@ from conductor.engine.pricing import ModelPricing
 from conductor.engine.validator import ValidatorInterrupted
 from conductor.engine.workflow import WorkflowEngine, _cancel_and_drain_group_tasks
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
-from conductor.exceptions import BudgetExceededError, InterruptError
+from conductor.exceptions import BudgetExceededError, ExecutionError, InterruptError
 from conductor.executor.agent import AgentExecutor
 from conductor.gates.interrupt import InterruptAction, InterruptResult
 from conductor.providers.base import AgentOutput
@@ -896,7 +896,52 @@ class TestValidatorCostAndFailurePaths:
             for r in engine.usage_tracker.get_summary().agents
             if r.agent_name == "reviewer (validator)"
         ]
-        assert len(vrows) == 1  # discarded run not recorded on the partial path
+        assert len(vrows) == 1  # the discarded run reported no tokens, so it adds no row
+
+    @pytest.mark.parametrize("interrupted", ["grader", "re-run", "re-run with text"])
+    async def test_interrupted_validator_call_keeps_its_tokens(self, interrupted: str) -> None:
+        """A $0.40 answer and a $0.30 interrupted call exceed $0.50, so nothing runs again."""
+
+        def answer(tokens: int, content: dict[str, Any], *, partial: bool = False) -> AgentOutput:
+            return AgentOutput(
+                content=content,
+                raw_response="",
+                model="gpt-4",
+                input_tokens=tokens,
+                output_tokens=0,
+                partial=partial,
+            )
+
+        calls: list[str] = []
+
+        async def execute(*, agent: AgentDef, **kwargs: Any) -> AgentOutput:
+            grading = _is_validator_agent(agent)
+            calls.append("grader" if grading else "primary")
+            if len(calls) == (2 if interrupted == "grader" else 3):
+                text = {"summary": "cut"} if interrupted == "re-run with text" else {}
+                return answer(750, text, partial=True)
+            if grading:
+                return answer(0, {"passed": len(calls) > 2, "issues": ["fix"]})
+            return answer(1000, {"summary": "v1"})
+
+        engine, executor, _ = self._engine_and_executor(execute)
+        engine.config.workflow.limits.budget_usd = 0.50
+        engine.limits.budget_usd = 0.50
+        engine.limits.budget_mode = "enforce"
+        provider = executor.provider
+        assert provider is not None
+        provider.get_model_pricing = AsyncMock(  # type: ignore[method-assign]
+            return_value=ModelPricing(input_per_mtok=400, output_per_mtok=0)
+        )
+        decision = InterruptResult(action=InterruptAction.CONTINUE, guidance="Go on")
+        with (
+            patch.object(engine._interrupt_handler, "handle_interrupt", return_value=decision),
+            pytest.raises(BudgetExceededError) as stop,
+        ):
+            await engine.run({})
+
+        assert calls == ["primary", "grader", *(["primary"] if interrupted != "grader" else [])]
+        assert stop.value.spent_usd == pytest.approx(0.70)
 
     @pytest.mark.parametrize("interrupted", ["grader", "re-run"])
     async def test_interrupt_records_dropped_first_attempt(self, interrupted: str) -> None:
@@ -999,12 +1044,18 @@ class TestValidatorCostAndFailurePaths:
         assert attempts == 1
         assert stop.value.spent_usd == pytest.approx(0.70)
 
-    @pytest.mark.parametrize("sibling", ["grading", "re-run", "pricing"])
+    @pytest.mark.parametrize(
+        "sibling", ["grading", "re-run", "pricing", "interrupted-pricing", "grade-pricing"]
+    )
     @pytest.mark.parametrize("step", ["parallel", "for_each"])
     async def test_interrupted_group_counts_the_cancelled_sibling(
         self, step: str, sibling: str
     ) -> None:
-        """Both $0.40 answers were billed, so a $0.50 budget does not repeat the group."""
+        """Both $0.40 answers were billed, so a $0.50 budget does not repeat the group.
+
+        In ``interrupted-pricing`` both graders are interrupted, and the lookup for
+        one answer is held until the other interruption cancels the group.
+        """
         worker = {
             "name": "x",
             "model": "gpt-4",
@@ -1074,12 +1125,21 @@ class TestValidatorCostAndFailurePaths:
                 elif sibling == "grading":
                     sibling_busy.set()
                     await asyncio.Event().wait()
+                elif sibling == "grade-pricing":
+                    return AgentOutput(
+                        content=content,
+                        raw_response="",
+                        model="judge-y",
+                        input_tokens=1000,
+                        output_tokens=0,
+                    )
                 else:
                     content = {}
             return AgentOutput(content=content, raw_response="", model="judge", partial=not content)
 
         async def price(model: str) -> ModelPricing:
-            if sibling == "pricing" and model == "model-y":
+            held = {"pricing": "model-y", "interrupted-pricing": "model-y"}
+            if model == held.get(sibling, "judge-y"):
                 sibling_busy.set()
                 await draining.wait()
             return ModelPricing(input_per_mtok=400, output_per_mtok=0)
@@ -1101,13 +1161,84 @@ class TestValidatorCostAndFailurePaths:
             await asyncio.wait_for(engine.run({"items": ["x", "y"]}), 10)
 
         assert sorted(answered) == ["x", "y"]
-        assert stop.value.spent_usd == pytest.approx(0.80)
+        assert stop.value.spent_usd == pytest.approx(1.20 if sibling == "grade-pricing" else 0.80)
 
+    @pytest.mark.parametrize("step", ["parallel", "for_each"])
+    async def test_failed_group_counts_the_sibling_in_its_price_lookup(self, step: str) -> None:
+        """The member that answered before its sibling failed keeps its row."""
+        worker = {"name": "x", "model": "gpt-4", "prompt": "x"}
+        group = {"name": "team", "failure_mode": "fail_fast", "routes": [{"to": "$end"}]}
+        flow: dict[str, Any] = {
+            "parallel": {
+                "agents": [worker, {**worker, "name": "y", "prompt": "y"}],
+                "parallel": [{**group, "agents": ["x", "y"]}],
+            },
+            "for_each": {
+                "agents": [],
+                "for_each": [
+                    {
+                        **group,
+                        "type": "for_each",
+                        "source": "workflow.input.items",
+                        "as": "item",
+                        "agent": {**worker, "prompt": "{{ item }}"},
+                    }
+                ],
+            },
+        }[step]
+        workflow = {"name": "w", "entry_point": "team", "runtime": {"provider": "copilot"}}
+        looking_up = asyncio.Event()
+        draining = asyncio.Event()
+
+        async def execute(*, rendered_prompt: str, **kwargs: Any) -> AgentOutput:
+            if rendered_prompt == "x":
+                await looking_up.wait()
+                raise RuntimeError("provider unavailable")
+            return AgentOutput(
+                content={"result": "y"},
+                raw_response="",
+                model="model-y",
+                input_tokens=1000,
+                output_tokens=0,
+            )
+
+        async def price(model: str) -> ModelPricing:
+            looking_up.set()
+            await draining.wait()
+            return ModelPricing(input_per_mtok=400, output_per_mtok=0)
+
+        async def drain(tasks: list[asyncio.Task[Any]]) -> None:
+            asyncio.get_running_loop().call_soon(draining.set)
+            await _cancel_and_drain_group_tasks(tasks)
+
+        provider = CopilotProvider(mock_handler=lambda a, p, c: {})
+        provider.execute = execute  # type: ignore[method-assign]
+        provider.get_model_pricing = price  # type: ignore[method-assign]
+        engine = WorkflowEngine(
+            WorkflowConfig.model_validate({"workflow": workflow, **flow}), provider
+        )
+        with (
+            patch("conductor.engine.workflow._cancel_and_drain_group_tasks", drain),
+            pytest.raises(ExecutionError, match="provider unavailable"),
+        ):
+            await asyncio.wait_for(engine.run({"items": ["x", "y"]}), 10)
+
+        usage = engine.usage_tracker.get_summary()
+        assert [r.agent_name for r in usage.agents] == ["y" if step == "parallel" else "team[1]"]
+        assert usage.total_cost_usd == pytest.approx(0.40)
+
+    @pytest.mark.parametrize("cancels", [1, 2])
     async def test_cancelled_price_lookup_does_not_hold_up_the_stop(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, cancels: int
     ) -> None:
-        """The call is counted at the static price when its lookup does not answer."""
-        monkeypatch.setattr("conductor.engine.workflow._CANCELLED_PRICE_LOOKUP_SECONDS", 0.01)
+        """The call is counted at the static price when its lookup does not answer.
+
+        A second cancel ends the wait at once and keeps the row too.
+        """
+        monkeypatch.setattr(
+            "conductor.engine.workflow._CANCELLED_PRICE_LOOKUP_SECONDS",
+            0.01 if cancels == 1 else 60,
+        )
         looking_up = asyncio.Event()
 
         async def exec_fn(**kwargs: Any) -> AgentOutput:
@@ -1130,7 +1261,9 @@ class TestValidatorCostAndFailurePaths:
             engine._apply_validator(agent, original, 0.5, {}, executor, None, None)
         )
         await asyncio.wait_for(looking_up.wait(), 5)
-        step.cancel()
+        for _ in range(cancels):
+            step.cancel()
+            await asyncio.sleep(0)
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(asyncio.shield(step), 5)
 

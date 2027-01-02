@@ -1412,12 +1412,11 @@ class TestInterruptedAttemptUsage:
         """Build an engine whose first planner attempt is interrupted after ``input_tokens``."""
         from conductor.providers.base import AgentOutput
 
-        attempts = 0
+        self.calls: list[str] = []
 
         async def execute(*, agent: AgentDef, **kwargs: Any) -> AgentOutput:
-            nonlocal attempts
-            attempts += 1
-            if attempts == 1:
+            self.calls.append(agent.name)
+            if len(self.calls) == 1:
                 return AgentOutput(
                     content=first,
                     raw_response="",
@@ -1529,7 +1528,9 @@ class TestInterruptedAttemptUsage:
         ]
 
     @pytest.mark.parametrize("mode", ["enforce", "audit"])
-    @pytest.mark.parametrize("path", ["guidance", "no-partial-text", "resume", "disconnected"])
+    @pytest.mark.parametrize(
+        "path", ["guidance", "no-partial-text", "resume", "disconnected", "follow-up"]
+    )
     async def test_budget_is_checked_before_the_replacement_starts(
         self, two_agent_config: WorkflowConfig, path: str, mode: str
     ) -> None:
@@ -1540,8 +1541,10 @@ class TestInterruptedAttemptUsage:
             pricing={"gpt-4": PricingOverride(input_per_mtok=200.0, output_per_mtok=5000.0)}
         )
         first = {} if path == "no-partial-text" else {"plan": "partial"}
-        if path in ("resume", "disconnected"):
-            engine = self._dashboard_engine(two_agent_config, first, connected=path == "resume")
+        if path in ("resume", "disconnected", "follow-up"):
+            engine = self._dashboard_engine(
+                two_agent_config, first, connected=path != "disconnected"
+            )
         else:
             engine = self._engine(two_agent_config, first)
             engine._event_emitter = WorkflowEventEmitter()
@@ -1549,6 +1552,28 @@ class TestInterruptedAttemptUsage:
         assert engine._event_emitter is not None
         engine._event_emitter.subscribe(events.append)
         decision = InterruptResult(action=InterruptAction.CONTINUE, guidance="Be specific")
+        if path == "follow-up":
+            # The dashboard sends guidance to a Copilot session that can go on.
+            provider = engine.provider
+            assert isinstance(provider, CopilotProvider)
+            session = provider._interrupted_session = object()
+
+            async def send_followup(resumed: object, text: str, **kwargs: Any) -> Any:
+                assert (resumed, text) == (session, "Be specific")
+                assert provider.execute is not None
+                output = await provider.execute(agent=two_agent_config.agents[0])
+                self.calls[-1] = "follow-up"
+                return output
+
+            first_call = provider.execute
+
+            async def execute(**kwargs: Any) -> Any:
+                if not self.calls:
+                    engine.submit_guidance("Be specific")
+                return await first_call(**kwargs)
+
+            provider.execute = execute  # type: ignore[method-assign]
+            provider.send_followup = send_followup  # type: ignore[method-assign]
 
         with patch.object(engine._interrupt_handler, "handle_interrupt", return_value=decision):
             if mode == "enforce":
@@ -1556,9 +1581,12 @@ class TestInterruptedAttemptUsage:
                     await engine.run({"goal": "test"})
                 assert stop.value.spent_usd == pytest.approx(0.70)
                 assert stop.value.current_agent == "planner"
+                assert self.calls == ["planner"]
                 assert self._rows(engine) == [("planner", 1000, 100)]
             else:
                 await engine.run({"goal": "test"})
+                second = "follow-up" if path == "follow-up" else "planner"
+                assert self.calls == ["planner", second, "executor"]
                 assert self._rows(engine) == [
                     ("planner", 1000, 100),
                     ("planner", 7, 1),
@@ -1570,6 +1598,64 @@ class TestInterruptedAttemptUsage:
         if path == "guidance":
             # A resumed run still has the guidance the user typed before the stop.
             assert engine.context.user_guidance == ["Be specific"]
+
+    async def test_queued_guidance_survives_a_budget_stop(
+        self, two_agent_config: WorkflowConfig, tmp_path: Path
+    ) -> None:
+        """Text sent during the interrupted call reaches the planner after a resume."""
+        from conductor.engine.checkpoint import CheckpointManager
+        from conductor.engine.context import WorkflowContext
+        from conductor.engine.limits import LimitEnforcer
+
+        limits = two_agent_config.workflow.limits
+        limits.budget_usd, limits.budget_mode = 0.50, "enforce"
+        two_agent_config.workflow.cost = CostConfig(
+            pricing={"gpt-4": PricingOverride(input_per_mtok=200.0, output_per_mtok=5000.0)}
+        )
+        engine = self._dashboard_engine(two_agent_config, {"plan": "partial"}, connected=True)
+        engine.workflow_path = tmp_path / "workflow.yaml"
+        engine.workflow_path.write_text("workflow: {name: two-agent}\n", encoding="utf-8")
+        assert engine.provider is not None and engine._event_emitter is not None
+        applied: list[tuple[str, str]] = []
+        engine._event_emitter.subscribe(
+            lambda event: (
+                applied.append((event.data["text"], event.data["source"]))
+                if event.type == "guidance_applied"
+                else None
+            )
+        )
+        first_call = engine.provider.execute
+
+        async def execute(**kwargs: Any) -> Any:
+            engine.submit_guidance("Be specific")
+            return await first_call(**kwargs)
+
+        engine.provider.execute = execute  # type: ignore[method-assign]
+        with (
+            patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path),
+            pytest.raises(BudgetExceededError),
+        ):
+            await engine.run({"goal": "test"})
+        assert applied == [("Be specific", "dashboard")]
+
+        assert engine._last_checkpoint_path is not None
+        checkpoint = CheckpointManager.load_checkpoint(engine._last_checkpoint_path)
+        prompts: list[str] = []
+
+        def answer(agent: AgentDef, prompt: str, context: dict[str, Any]) -> dict[str, Any]:
+            prompts.append(prompt)
+            return {next(iter(agent.output or {})): "done"}
+
+        resumed = WorkflowEngine(two_agent_config, CopilotProvider(mock_handler=answer))
+        resumed.set_context(WorkflowContext.from_dict(checkpoint.context))
+        resumed.set_limits(
+            LimitEnforcer.from_dict(
+                checkpoint.limits, timeout_seconds=None, budget_usd=None, budget_mode="audit"
+            )
+        )
+        await resumed.resume(checkpoint.current_agent)
+        assert prompts[0].startswith("Plan: test")
+        assert prompts[0].count("Be specific") == 1
 
     @pytest.mark.parametrize(
         ("input_tokens", "planner_seconds"),

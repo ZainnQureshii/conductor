@@ -184,10 +184,10 @@ async def test_answer_without_usage_leaves_its_time_in_the_next_row(
     assert [(r.agent_name, r.elapsed_seconds) for r in rows] == [("advisor", 3.0)]
 
 
-async def test_budget_stops_a_dialog_before_the_answer_is_replaced(
+async def test_budget_stops_before_the_dialog_asks_the_user(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The first answer costs $0.70 of a $0.50 budget, so no second call starts."""
+    """The first answer costs $0.70 of a $0.50 budget, so what the user types would be lost."""
     limits = LimitsConfig(budget_usd=0.50, budget_mode="enforce")
     engine, attempts = _dialog_engine(monkeypatch, limits=limits)
     dialog = DialogResult(
@@ -195,11 +195,14 @@ async def test_budget_stops_a_dialog_before_the_answer_is_replaced(
     )
 
     with (
-        patch.object(engine._dialog_handler, "handle_dialog", AsyncMock(return_value=dialog)),
+        patch.object(
+            engine._dialog_handler, "handle_dialog", AsyncMock(return_value=dialog)
+        ) as ask,
         pytest.raises(BudgetExceededError) as stop,
     ):
         await engine.run({})
 
+    ask.assert_not_called()
     assert attempts == [1]
     assert stop.value.spent_usd == pytest.approx(0.70)
     # The stop is not handled as a failed dialog, which would carry on with the first answer.
@@ -208,6 +211,25 @@ async def test_budget_stops_a_dialog_before_the_answer_is_replaced(
     assert [(r.agent_name, r.input_tokens, r.elapsed_seconds) for r in rows] == [
         ("advisor", 1000, 1.0)
     ]
+
+
+async def test_dialog_that_does_not_start_counts_the_answer_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a dialog the step completes before the usual budget check, at $0.70."""
+    limits = LimitsConfig(budget_usd=0.50, budget_mode="enforce")
+    engine, attempts = _dialog_engine(monkeypatch, limits=limits)
+    assert engine.provider is not None
+    no_dialog = AsyncMock(return_value='{"trigger": false, "reason": "sure", "question": ""}')
+    monkeypatch.setattr(engine.provider, "execute_dialog_turn", no_dialog)
+
+    with pytest.raises(BudgetExceededError) as stop:
+        await engine.run({})
+
+    assert attempts == [1]
+    assert stop.value.spent_usd == pytest.approx(0.70)
+    assert engine.context.agent_outputs["advisor"] == {"answer": "v1"}
+    assert len(engine.usage_tracker.get_summary().agents) == 1
 
 
 async def test_validator_row_times_only_the_attempt_it_rejects(
