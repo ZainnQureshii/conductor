@@ -35,7 +35,7 @@ from conductor.config.schema import (
 from conductor.engine.limits import LimitEnforcer
 from conductor.engine.workflow import WorkflowEngine
 from conductor.events import WorkflowEventEmitter
-from conductor.exceptions import BudgetExceededError
+from conductor.exceptions import BudgetExceededError, ExecutionError
 from conductor.providers.base import AgentOutput
 from conductor.providers.copilot import CopilotProvider
 from conductor.redaction import REDACTED_MARKER, RunRedactor
@@ -894,6 +894,56 @@ class TestBudgetSubworkflowRollup:
         usage = engine.usage_tracker.get_summary()
         assert [r.agent_name for r in usage.agents] == ["inner"]
         assert usage.total_cost_usd == pytest.approx(0.70)
+
+    async def test_cancelled_child_counts_a_call_in_its_price_lookup(self, tmp_path: Path) -> None:
+        """A fail-fast group cancels b while the $0.40 call it made waits for its price."""
+        from conductor.config.loader import load_config
+
+        inner = {
+            "name": "inner",
+            "model": "gpt-4",
+            "prompt": "{{ workflow.input.item }}",
+            "routes": [{"to": "$end"}],
+        }
+        self._write(tmp_path / "child.yaml", {"agents": [inner]}, budget=None)
+        group = {
+            "name": "each",
+            "type": "for_each",
+            "source": "workflow.input.items",
+            "as": "item",
+            "failure_mode": "fail_fast",
+            "agent": {
+                "name": "delegate",
+                "type": "workflow",
+                "workflow": "child.yaml",
+                "input_mapping": {"item": "{{ item }}"},
+            },
+            "routes": [{"to": "$end"}],
+        }
+        parent = tmp_path / "parent.yaml"
+        self._write(parent, {"for_each": [group], "agents": []}, budget=None)
+        looking_up = asyncio.Event()
+
+        async def execute(*, rendered_prompt: str, **kwargs: Any) -> AgentOutput:
+            if rendered_prompt == "a":
+                await looking_up.wait()
+                raise RuntimeError("provider unavailable")
+            return self._answer(40, {"result": "ok"})
+
+        async def price(model: str) -> None:
+            looking_up.set()
+            await asyncio.sleep(0.05)
+
+        provider = CopilotProvider(mock_handler=lambda *_a, **_kw: {})
+        provider.execute = execute  # type: ignore[method-assign]
+        provider.get_model_pricing = price  # type: ignore[method-assign]
+        engine = WorkflowEngine(load_config(parent), provider, workflow_path=parent)
+        with pytest.raises(ExecutionError, match="provider unavailable"):
+            await asyncio.wait_for(engine.run({"items": ["a", "b"]}), 10)
+
+        usage = engine.usage_tracker.get_summary()
+        assert [r.agent_name for r in usage.agents] == ["inner"]
+        assert usage.total_cost_usd == pytest.approx(0.40)
 
     @pytest.mark.parametrize("interrupted", ["partial", "empty", "validator"])
     async def test_budget_stop_does_not_interrupt_the_next_child(

@@ -2838,8 +2838,9 @@ class WorkflowEngine:
         each flag, applying immediately rather than queuing (see that
         method's docstring). Does not itself apply the guidance to
         ``self.context``: it only wakes whichever consumer is waiting
-        (``_drain_pending_guidance`` at the next loop-top boundary, or the
-        guidance wait-arm inside a live :meth:`_handle_web_pause`).
+        (``_drain_pending_guidance`` at the next loop-top boundary or before
+        a failure checkpoint, or the guidance wait-arm inside a live
+        :meth:`_handle_web_pause`).
 
         Args:
             text: The guidance text to queue.
@@ -2880,7 +2881,8 @@ class WorkflowEngine:
         Called at the top of ``_execute_loop``'s ``while True``, right after
         ``_maybe_save_periodic_checkpoint`` — the one choke point every step
         type passes through, so guidance reaches the next agent, parallel
-        group, for-each group, script, set, or wait step alike.
+        group, for-each group, script, set, or wait step alike. Also called
+        before a failure checkpoint is written, so a resume has the text.
 
         Root-only (mirrors ``_periodic_checkpoints_active``): draining at
         every sub-workflow depth would let concurrent for-each sub-workflows
@@ -9077,11 +9079,11 @@ class WorkflowEngine:
         a re-run succeeds, the discarded first attempt (two rows sharing that
         label) — so the primary row reflects the effective output while the
         validator rows make the feature's extra cost explicit. If the re-run
-        itself fails (or is interrupted), the original output is returned and
-        recorded once by the caller under the primary name — it is *not* also
-        attributed to the validator row.
-        An interrupted grading call or re-run that
-        reported tokens adds its own validator row.
+        itself fails, or an interrupt leaves it with partial text, the original
+        output is returned and recorded once by the caller under the primary
+        name — it is *not* also attributed to the validator row. It keeps its
+        validator row when the step is repeated or cancelled. An interrupted
+        grading call or re-run that reported tokens adds its own validator row.
 
         Args:
             agent: The primary agent (must have ``validator`` set).
@@ -10984,11 +10986,12 @@ class WorkflowEngine:
                             _agent_elapsed = _time.time() - _agent_start
 
                         # Record usage and calculate cost
-                        pricing_source = await self._ensure_pricing_resolved(
-                            resolved_agent, output.model, agent_realm
-                        )
-                        usage = self.usage_tracker.record(
-                            agent.name, output, _agent_elapsed - _dropped_elapsed, pricing_source
+                        usage = await self._record_billed_call(
+                            agent.name,
+                            resolved_agent,
+                            output,
+                            _agent_elapsed - _dropped_elapsed,
+                            agent_realm,
                         )
                         if output.session_seconds is not None:
                             self.usage_tracker.record_sandbox(
