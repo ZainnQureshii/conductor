@@ -785,6 +785,9 @@ def _billing_mode_field(mode: BillingMode | None) -> dict[str, BillingMode]:
     return {"billing_mode": mode} if mode is not None else {}
 
 
+_CANCELLED_PRICE_LOOKUP_SECONDS = 5.0
+"""How long a cancelled step may wait for the price of a call it already made."""
+
 _DECISION_PROVIDER_ACQUIRE_TIMEOUT_SECONDS = 120.0
 """Local bound on constructing the root provider for a decision step."""
 
@@ -8648,8 +8651,31 @@ class WorkflowEngine:
         """
         if not self._has_usage(output):
             return None
-        pricing_source = await self._ensure_pricing_resolved(agent, output.model, realm)
-        return self.usage_tracker.record(usage_label, output, elapsed, pricing_source)
+        return await self._record_billed_call(usage_label, agent, output, elapsed, realm)
+
+    async def _record_billed_call(
+        self,
+        usage_label: str,
+        agent: AgentDef,
+        output: AgentOutput,
+        elapsed: float,
+        realm: AgentRealm | None,
+    ) -> AgentUsage:
+        """Record a completed call, even if the step is cancelled during the price lookup.
+
+        A fail-fast group cancels its siblings and then checks the budget, so
+        the row must be there by then. The cancellation still propagates.
+        """
+        lookup = asyncio.ensure_future(self._ensure_pricing_resolved(agent, output.model, realm))
+        try:
+            source = await asyncio.shield(lookup)
+        except asyncio.CancelledError:
+            await asyncio.wait({lookup}, timeout=_CANCELLED_PRICE_LOOKUP_SECONDS)
+            source = lookup.result() if lookup.done() else None
+            lookup.cancel()
+            self.usage_tracker.record(usage_label, output, elapsed, source)
+            raise
+        return self.usage_tracker.record(usage_label, output, elapsed, source)
 
     async def _handle_partial_output(
         self,
@@ -9113,6 +9139,17 @@ class WorkflowEngine:
         else:
             primary_prompt = primary_prompts[-1] if primary_prompts else None
 
+        # Count the attempt first and take the row back where the attempt is kept,
+        # so an interrupt or a cancellation at any later point leaves it counted.
+        held = await self._record_dropped_attempt(
+            validator_row, agent, output, primary_elapsed, realm
+        )
+
+        def keep() -> AgentOutput:
+            if held is not None:
+                self.usage_tracker.discard(held)
+            return output
+
         validator_model = cfg.model or agent.model
         _emit_v(
             "agent_validator_start",
@@ -9191,11 +9228,7 @@ class WorkflowEngine:
                     )
             else:
                 outcome = await self._execution_session.invoke(validate_coro)
-        except asyncio.CancelledError:
-            raise
-        except ValidatorInterrupted:
-            # The caller repeats the whole step, so this attempt is dropped.
-            await self._record_dropped_attempt(validator_row, agent, output, primary_elapsed, realm)
+        except (asyncio.CancelledError, ValidatorInterrupted):
             raise
         except Exception as exc:
             if self._execution_session.sealed:
@@ -9236,7 +9269,7 @@ class WorkflowEngine:
         )
 
         if outcome.passed or (validation_cycle is not None and out is not None and out.partial):
-            return output
+            return keep()
 
         will_retry = cfg.max_retries > 0
         _emit_v(
@@ -9245,7 +9278,7 @@ class WorkflowEngine:
         )
 
         if not will_retry:
-            return output
+            return keep()
 
         feedback = self._build_validation_feedback(outcome.issues)
         continuation_state = output.continuation_state
@@ -9328,22 +9361,21 @@ class WorkflowEngine:
                     "continued": continue_remote or continuation_state is not None,
                 },
             )
-            return output
+            return keep()
 
         # A re-run interrupted mid-flight returns partial output; keep the
         # original so the caller's partial / pause-resume handling (which ran
         # against the non-partial original) isn't bypassed.
         if new_output is not None and new_output.partial and not new_output.content:
-            await self._record_dropped_attempt(validator_row, agent, output, primary_elapsed, realm)
             raise ValidatorInterrupted
         if new_output is None or new_output.partial:
-            return output
+            return keep()
 
         # The re-run succeeded and is now the effective output (recorded under
-        # the primary name by the caller). Attribute the now-discarded first
-        # attempt to the validator row so its cost isn't lost.
-        pricing_source = await self._ensure_pricing_resolved(agent, output.model, realm)
-        self.usage_tracker.record(validator_row, output, primary_elapsed, pricing_source)
+        # the primary name by the caller). The now-discarded first attempt keeps
+        # its validator row, so its cost isn't lost.
+        if held is None:
+            self.usage_tracker.record(validator_row, output, primary_elapsed)
         return new_output
 
     @staticmethod
@@ -12093,11 +12125,8 @@ class WorkflowEngine:
                     _agent_elapsed = _time.time() - _agent_start
 
                 # Record usage and calculate cost
-                pricing_source = await self._ensure_pricing_resolved(
-                    resolved_agent, output.model, realm
-                )
-                usage = self.usage_tracker.record(
-                    agent.name, output, _agent_elapsed, pricing_source
+                usage = await self._record_billed_call(
+                    agent.name, resolved_agent, output, _agent_elapsed, realm
                 )
                 if output.session_seconds is not None:
                     self.usage_tracker.record_sandbox(
@@ -12833,11 +12862,8 @@ class WorkflowEngine:
                     _item_elapsed = _time.time() - _item_start
 
                 # Record usage and calculate cost
-                pricing_source = await self._ensure_pricing_resolved(
-                    qualified_agent, output.model, realm
-                )
-                usage = self.usage_tracker.record(
-                    f"{for_each_group.name}[{key}]", output, _item_elapsed, pricing_source
+                usage = await self._record_billed_call(
+                    f"{for_each_group.name}[{key}]", qualified_agent, output, _item_elapsed, realm
                 )
                 if output.session_seconds is not None:
                     self.usage_tracker.record_sandbox(

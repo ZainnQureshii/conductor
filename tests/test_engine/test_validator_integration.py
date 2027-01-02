@@ -31,8 +31,9 @@ from conductor.config.schema import (
     WorkflowConfig,
     WorkflowDef,
 )
+from conductor.engine.pricing import ModelPricing
 from conductor.engine.validator import ValidatorInterrupted
-from conductor.engine.workflow import WorkflowEngine
+from conductor.engine.workflow import WorkflowEngine, _cancel_and_drain_group_tasks
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
 from conductor.exceptions import BudgetExceededError, InterruptError
 from conductor.executor.agent import AgentExecutor
@@ -997,6 +998,149 @@ class TestValidatorCostAndFailurePaths:
 
         assert attempts == 1
         assert stop.value.spent_usd == pytest.approx(0.70)
+
+    @pytest.mark.parametrize("sibling", ["grading", "re-run", "pricing"])
+    @pytest.mark.parametrize("step", ["parallel", "for_each"])
+    async def test_interrupted_group_counts_the_cancelled_sibling(
+        self, step: str, sibling: str
+    ) -> None:
+        """Both $0.40 answers were billed, so a $0.50 budget does not repeat the group."""
+        worker = {
+            "name": "x",
+            "model": "gpt-4",
+            "prompt": "x",
+            "output": {"summary": {"type": "string"}},
+            "validator": {"criteria": "check", "max_retries": 1},
+        }
+        peer = {**worker, "name": "y", "prompt": "y"}
+        if sibling == "pricing":
+            del peer["validator"]  # its only lookup is the one for the group's own row
+        group = {"name": "team", "failure_mode": "fail_fast", "routes": [{"to": "$end"}]}
+        flow: dict[str, Any] = {
+            "parallel": {
+                "agents": [worker, peer],
+                "parallel": [{**group, "agents": ["x", "y"]}],
+            },
+            "for_each": {
+                "agents": [],
+                "for_each": [
+                    {
+                        **group,
+                        "type": "for_each",
+                        "source": "workflow.input.items",
+                        "as": "item",
+                        "agent": {**worker, "prompt": "{{ item }}"},
+                    }
+                ],
+            },
+        }[step]
+        config = WorkflowConfig.model_validate(
+            {
+                "workflow": {
+                    "name": "validator-siblings",
+                    "entry_point": "team",
+                    "runtime": {"provider": "copilot"},
+                    "limits": {"budget_usd": 0.50, "budget_mode": "enforce"},
+                },
+                **flow,
+            }
+        )
+        answered: list[str] = []
+        sibling_busy = asyncio.Event()
+        draining = asyncio.Event()
+
+        async def execute(*, agent: AgentDef, rendered_prompt: str, **kwargs: Any) -> AgentOutput:
+            if not _is_validator_agent(agent):
+                member = rendered_prompt[0]
+                if member == "y" and "y" in answered and not sibling_busy.is_set():
+                    sibling_busy.set()
+                    await asyncio.Event().wait()
+                answered.append(member)
+                return AgentOutput(
+                    content={"summary": member},
+                    raw_response="",
+                    model=f"model-{member}",
+                    input_tokens=1000,
+                    output_tokens=0,
+                )
+            content: dict[str, Any] = {"passed": True, "issues": []}
+            graded = "x" if '"summary": "x"' in rendered_prompt else "y"
+            if answered.count(graded) == 1:
+                if graded == "x":
+                    await sibling_busy.wait()
+                    content = {}
+                elif sibling == "re-run":
+                    content = {"passed": False, "issues": ["fix"]}
+                elif sibling == "grading":
+                    sibling_busy.set()
+                    await asyncio.Event().wait()
+                else:
+                    content = {}
+            return AgentOutput(content=content, raw_response="", model="judge", partial=not content)
+
+        async def price(model: str) -> ModelPricing:
+            if sibling == "pricing" and model == "model-y":
+                sibling_busy.set()
+                await draining.wait()
+            return ModelPricing(input_per_mtok=400, output_per_mtok=0)
+
+        async def drain(tasks: list[asyncio.Task[Any]]) -> None:
+            asyncio.get_running_loop().call_soon(draining.set)
+            await _cancel_and_drain_group_tasks(tasks)
+
+        provider = CopilotProvider(mock_handler=lambda a, p, c: {})
+        provider.execute = execute  # type: ignore[method-assign]
+        provider.get_model_pricing = price  # type: ignore[method-assign]
+        engine = WorkflowEngine(config, provider, interrupt_event=asyncio.Event())
+        decision = InterruptResult(action=InterruptAction.CONTINUE, guidance="Go on")
+        with (
+            patch.object(engine._interrupt_handler, "handle_interrupt", return_value=decision),
+            patch("conductor.engine.workflow._cancel_and_drain_group_tasks", drain),
+            pytest.raises(BudgetExceededError) as stop,
+        ):
+            await asyncio.wait_for(engine.run({"items": ["x", "y"]}), 10)
+
+        assert sorted(answered) == ["x", "y"]
+        assert stop.value.spent_usd == pytest.approx(0.80)
+
+    async def test_cancelled_price_lookup_does_not_hold_up_the_stop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The call is counted at the static price when its lookup does not answer."""
+        monkeypatch.setattr("conductor.engine.workflow._CANCELLED_PRICE_LOOKUP_SECONDS", 0.01)
+        looking_up = asyncio.Event()
+
+        async def exec_fn(**kwargs: Any) -> AgentOutput:
+            raise AssertionError("the grader must not start")
+
+        async def price(model: str) -> None:
+            looking_up.set()
+            await asyncio.Event().wait()
+
+        engine, executor, agent = self._engine_and_executor(exec_fn)
+        executor.provider.get_model_pricing = price  # type: ignore[method-assign]
+        original = AgentOutput(
+            content={"summary": "orig"},
+            raw_response="",
+            model="gpt-4",
+            input_tokens=900,
+            output_tokens=400,
+        )
+        step = asyncio.create_task(
+            engine._apply_validator(agent, original, 0.5, {}, executor, None, None)
+        )
+        await asyncio.wait_for(looking_up.wait(), 5)
+        step.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(step), 5)
+
+        (row,) = engine.usage_tracker.get_summary().agents
+        assert (row.agent_name, row.input_tokens, row.elapsed_seconds) == (
+            "reviewer (validator)",
+            900,
+            0.5,
+        )
+        assert row.cost_usd is not None
 
     @pytest.mark.asyncio
     async def test_validator_timeout_fails_open(self) -> None:
